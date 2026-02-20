@@ -5,6 +5,12 @@ Converted from Pine Script strategy
 This strategy detects divergences between price and Cumulative Volume Delta (CVD)
 and uses ATR-based dynamic stop loss and take profit levels.
 
+FlipTimeframe:
+    A configurable time window (Eastern Time) during which all signals are
+    reversed: LONG ↔ SHORT, and SL ↔ TP swap positions.  The ML variant
+    includes the flip window as an optimized parameter so the walk-forward
+    grid search finds the time range that maximises historical performance.
+
 GPU Acceleration (AMD Radeon RX 580 / any OpenCL device):
   The ML sliding-window grid search can run on the GPU via PyOpenCL.
   Install with:  pip install pyopencl
@@ -14,7 +20,7 @@ GPU Acceleration (AMD Radeon RX 580 / any OpenCL device):
 
 import pandas as pd
 import numpy as np
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 from strategies import BaseStrategy
 
@@ -30,11 +36,12 @@ except ImportError:
 _ET = ZoneInfo('America/New_York')
 
 # ── OpenCL kernel ────────────────────────────────────────────────────────────
-# One work-item per parameter combination.
-# Each item independently replays the full CVD simulation on the window and
-# writes its score to the output array.
+# One work-item per (atr_mult, risk_reward, consec, opp_exit, flip_timeframe)
+# combination.  Each item independently replays the full CVD simulation on the
+# window and writes its score to the output array.
 _OPENCL_KERNEL = r"""
 __kernel void grid_search(
+    /* ── Window data (one value per candle) ── */
     __global const float* price_high,
     __global const float* price_high_prev,
     __global const float* cvd_low,
@@ -47,38 +54,48 @@ __kernel void grid_search(
     __global const float* high_arr,
     __global const float* low_arr,
     __global const float* close_arr,
+    __global const int*   tod_min_arr,   /* ET time-of-day in minutes (0-1439) */
     const int   n_candles,
     const int   min_idx,
-    __global const float* am_vals,
-    __global const float* rr_vals,
-    __global const int*   cc_vals,
-    __global const int*   oe_vals,
+    /* ── Parameter option arrays ── */
+    __global const float* am_vals,       /* atr_multiplier options              */
+    __global const float* rr_vals,       /* risk_reward_ratio options           */
+    __global const int*   cc_vals,       /* consecutive_candles options         */
+    __global const int*   oe_vals,       /* opposite_exit_count options         */
+    __global const int*   ft_start_arr,  /* flip start minutes (-1 = disabled)  */
+    __global const int*   ft_end_arr,    /* flip end   minutes (-1 = disabled)  */
+    /* ── Dimension sizes ── */
     const int n_am,
     const int n_rr,
     const int n_cc,
     const int n_oe,
+    const int n_ft,
+    /* ── Output ── */
     __global float* scores
 ) {
     int gid = get_global_id(0);
-    if (gid >= n_am * n_rr * n_cc * n_oe) return;
+    if (gid >= n_am * n_rr * n_cc * n_oe * n_ft) return;
 
-    /* Decode combination index (row-major: am outermost, oe innermost) */
+    /* Decode combination (ft innermost → am outermost) */
     int tmp  = gid;
+    int ft_i = tmp % n_ft; tmp /= n_ft;
     int oe_i = tmp % n_oe; tmp /= n_oe;
     int cc_i = tmp % n_cc; tmp /= n_cc;
     int rr_i = tmp % n_rr; tmp /= n_rr;
     int am_i = tmp;
 
-    float am = am_vals[am_i];
-    float rr = rr_vals[rr_i];
-    int   cc = cc_vals[cc_i];
-    int   oe = oe_vals[oe_i];
+    float am   = am_vals[am_i];
+    float rr   = rr_vals[rr_i];
+    int   cc   = cc_vals[cc_i];
+    int   oe   = oe_vals[oe_i];
+    int   ft_s = ft_start_arr[ft_i];   /* -1 means no flip */
+    int   ft_e = ft_end_arr[ft_i];
 
     float score  = 0.0f;
     int   trades = 0;
 
     int bull_cnt = 0, bear_cnt = 0;
-    int in_trade = 0, dir = 0;
+    int in_trade = 0, dir = 0;        /* dir: 1=long, -1=short */
     float t_sl = 0.0f, t_tp = 0.0f;
     int opp_cnt = 0;
 
@@ -138,14 +155,41 @@ __kernel void grid_search(
 
         /* ── New entry (flat only) ── */
         if (!in_trade && !skip_entry) {
+            /* Flip flag: are we inside the configured flip time window? */
+            int tod = tod_min_arr[i];
+            int in_flip = (ft_s >= 0) & (tod >= ft_s) & (tod < ft_e);
+
             if (bull_cnt >= cc) {
-                t_sl = close_arr[i] - sl_d;
-                t_tp = close_arr[i] + tp_d;
-                dir = 1; in_trade = 1; bull_cnt = 0; opp_cnt = 0;
+                if (in_flip) {
+                    /* Bullish in flip window → SHORT with SL/TP swapped.
+                       Original LONG:  SL=close-sl_d, TP=close+tp_d
+                       Flipped  SHORT: SL=close+tp_d (was TP)
+                                       TP=close-sl_d (was SL)              */
+                    t_sl = close_arr[i] + tp_d;
+                    t_tp = close_arr[i] - sl_d;
+                    dir = -1;
+                } else {
+                    t_sl = close_arr[i] - sl_d;
+                    t_tp = close_arr[i] + tp_d;
+                    dir = 1;
+                }
+                in_trade = 1; bull_cnt = 0; opp_cnt = 0;
+
             } else if (bear_cnt >= cc) {
-                t_sl = close_arr[i] + sl_d;
-                t_tp = close_arr[i] - tp_d;
-                dir = -1; in_trade = 1; bear_cnt = 0; opp_cnt = 0;
+                if (in_flip) {
+                    /* Bearish in flip window → LONG with SL/TP swapped.
+                       Original SHORT: SL=close+sl_d, TP=close-tp_d
+                       Flipped  LONG:  SL=close-tp_d (was TP)
+                                       TP=close+sl_d (was SL)              */
+                    t_sl = close_arr[i] - tp_d;
+                    t_tp = close_arr[i] + sl_d;
+                    dir = 1;
+                } else {
+                    t_sl = close_arr[i] + sl_d;
+                    t_tp = close_arr[i] - tp_d;
+                    dir = -1;
+                }
+                in_trade = 1; bear_cnt = 0; opp_cnt = 0;
             }
         }
     }
@@ -180,6 +224,9 @@ class CVDDivergenceStrategy(BaseStrategy):
     - opposite_exit_count : Consecutive opposite signals to force exit (default 2)
     - close_time_et       : Force-close all positions at this time each day,
                             "HH:MM" 24-hour Eastern Time (default "18:58")
+    - flip_timeframe      : ET time range "HH:MM-HH:MM" during which all signals
+                            are inverted (LONG↔SHORT, SL↔TP). None = disabled.
+                            Example: "9:30-16:00" flips during the regular session.
     """
 
     def __init__(self,
@@ -189,7 +236,8 @@ class CVDDivergenceStrategy(BaseStrategy):
                  atr_multiplier=1.5,
                  risk_reward_ratio=2.0,
                  opposite_exit_count=2,
-                 close_time_et="18:58"):
+                 close_time_et="18:58",
+                 flip_timeframe=None):
         super().__init__()
         self.lookback = lookback
         self.consecutive_candles = consecutive_candles
@@ -203,12 +251,50 @@ class CVDDivergenceStrategy(BaseStrategy):
         self._close_hour_et = int(_h)
         self._close_minute_et = int(_m)
 
+        # Flip-timeframe state (stored as minutes from midnight ET; -1 = disabled)
+        self.flip_timeframe = flip_timeframe
+        self._flip_start_min, self._flip_end_min = \
+            CVDDivergenceStrategy._parse_flip_timeframe_str(flip_timeframe)
+
         # Divergence counting state
         self.bullish_div_count = 0
         self.bearish_div_count = 0
         self.opposite_while_long = 0
         self.opposite_while_short = 0
         self.entry_bar = None
+
+    # ──────────────────────────────────────────────────────────────────
+    # Flip-timeframe helpers
+    # ──────────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _parse_flip_timeframe_str(s) -> Tuple[int, int]:
+        """
+        Parse a flip_timeframe string into (start_minutes, end_minutes).
+        Returns (-1, -1) when s is None (disabled).
+
+        Examples:
+            "9:30-16:00"  →  (570, 960)
+            "10:30-17:00" →  (630, 1020)
+            None          →  (-1, -1)
+        """
+        if s is None:
+            return -1, -1
+
+        def _to_min(t: str) -> int:
+            h, m = t.strip().split(':')
+            return int(h) * 60 + int(m)
+
+        start_s, end_s = s.split('-')
+        return _to_min(start_s), _to_min(end_s)
+
+    def _is_in_flip_range(self, index: int) -> bool:
+        """Return True if the candle at `index` falls within the flip time window."""
+        if self._flip_start_min < 0:
+            return False
+        et = self._get_et(index)
+        tod = et.hour * 60 + et.minute
+        return self._flip_start_min <= tod < self._flip_end_min
 
     # ──────────────────────────────────────────────────────────────────
     # Indicator helpers
@@ -291,8 +377,14 @@ class CVDDivergenceStrategy(BaseStrategy):
     # ──────────────────────────────────────────────────────────────────
 
     def generate_signals(self, index: int) -> Optional[Dict]:
-        """Generate entry signals based on consecutive one-sided divergences."""
+        """
+        Generate entry signals based on consecutive one-sided divergences.
 
+        If flip_timeframe is configured and the current candle falls inside
+        that ET time window, the signal is inverted before returning:
+            LONG  → SHORT  (original TP becomes new SL, original SL becomes new TP)
+            SHORT → LONG   (original TP becomes new SL, original SL becomes new TP)
+        """
         if index < self.lookback * 2:
             return None
 
@@ -316,27 +408,40 @@ class CVDDivergenceStrategy(BaseStrategy):
         sl_dist = atr * self.atr_multiplier
         tp_dist = sl_dist * self.risk_reward_ratio
 
-        if self.bullish_div_count >= self.consecutive_candles:
-            stop_loss   = current['close'] - sl_dist
-            take_profit = current['close'] + tp_dist
+        signal = None
 
+        if self.bullish_div_count >= self.consecutive_candles:
             self.bullish_div_count = 0
             self.opposite_while_long = 0
             self.entry_bar = index
+            signal = {
+                'direction':   'long',
+                'stop_loss':   current['close'] - sl_dist,
+                'take_profit': current['close'] + tp_dist,
+            }
 
-            return {'direction': 'long', 'stop_loss': stop_loss, 'take_profit': take_profit}
-
-        if self.bearish_div_count >= self.consecutive_candles:
-            stop_loss   = current['close'] + sl_dist
-            take_profit = current['close'] - tp_dist
-
+        elif self.bearish_div_count >= self.consecutive_candles:
             self.bearish_div_count = 0
             self.opposite_while_short = 0
             self.entry_bar = index
+            signal = {
+                'direction':   'short',
+                'stop_loss':   current['close'] + sl_dist,
+                'take_profit': current['close'] - tp_dist,
+            }
 
-            return {'direction': 'short', 'stop_loss': stop_loss, 'take_profit': take_profit}
+        # ── Apply flip_timeframe ──────────────────────────────────────
+        # When inside the flip window every signal is reversed:
+        #   LONG  SL=close-sl_d, TP=close+tp_d  →  SHORT SL=close+tp_d, TP=close-sl_d
+        #   SHORT SL=close+sl_d, TP=close-tp_d  →  LONG  SL=close-tp_d, TP=close+sl_d
+        if signal is not None and self._is_in_flip_range(index):
+            signal = {
+                'direction':   'short' if signal['direction'] == 'long' else 'long',
+                'stop_loss':   signal['take_profit'],
+                'take_profit': signal['stop_loss'],
+            }
 
-        return None
+        return signal
 
     def check_exit(self, index: int, position_direction: str) -> Optional[str]:
         """
@@ -392,12 +497,12 @@ class CVDDivergenceStrategyAggressive(CVDDivergenceStrategy):
     """Aggressive version with tighter parameters"""
     def __init__(self):
         super().__init__(
-            lookback=7,
+            lookback=10,
             consecutive_candles=2,
-            atr_length=50,
-            atr_multiplier=1.0,
-            risk_reward_ratio=1.5,
-            opposite_exit_count=1,
+            atr_length=117,
+            atr_multiplier=1.8,
+            risk_reward_ratio=2,
+            opposite_exit_count=8,
             close_time_et="18:58",
         )
 
@@ -442,6 +547,7 @@ class CVDDivergenceStrategyML(CVDDivergenceStrategy):
     - risk_reward_ratio   : Base take profit as multiple of stop loss
     - consecutive_candles : Consecutive divergence signals required for entry
     - opposite_exit_count : Opposite signals needed to force exit
+    - flip_timeframe      : ET time window to invert signals (or None = no flip)
 
     Fixed parameters (set at construction):
     - lookback            : Divergence detection period
@@ -458,6 +564,18 @@ class CVDDivergenceStrategyML(CVDDivergenceStrategy):
         'risk_reward_ratio':   [0.5,0.75,1,1.25,1.35,1.45,1.67,1.9,2.31,2.45,2.67,3,3.14,3.5,4,4.5,5],
         'consecutive_candles': [5,8,11,13,21,27,30],
         'opposite_exit_count': [1, 2, 3, 4, 5, 6, 7],
+        # None = no flip; strings define ET time ranges "HH:MM-HH:MM" to invert signals
+        'flip_timeframe':      [
+            None,            # no flip (always evaluated)
+            "9:30-11:00",    # opening session only
+            "9:30-13:00",    # morning
+            "9:30-16:00",    # full regular session
+            "10:00-12:00",   # late-open to midday
+            "10:30-13:00",   # mid-morning
+            "11:00-15:00",   # midday window
+            "12:00-16:00",   # afternoon
+            "13:00-17:00",   # late session
+        ],
     }
 
     def __init__(self,
@@ -468,6 +586,7 @@ class CVDDivergenceStrategyML(CVDDivergenceStrategy):
                  risk_reward_ratio=1,
                  consecutive_candles=3,
                  opposite_exit_count=5,
+                 flip_timeframe=None,
                  # EOD rule
                  close_time_et="18:58",
                  # Sliding window settings
@@ -483,6 +602,7 @@ class CVDDivergenceStrategyML(CVDDivergenceStrategy):
             risk_reward_ratio=risk_reward_ratio,
             opposite_exit_count=opposite_exit_count,
             close_time_et=close_time_et,
+            flip_timeframe=flip_timeframe,
         )
         self.window_size = window_size
         self.retrain_every = retrain_every
@@ -557,16 +677,30 @@ class CVDDivergenceStrategyML(CVDDivergenceStrategy):
             print(f"      Platform: {preferred.platform.name.strip()}")
             print(f"      Compute units: {preferred.max_compute_units}  |  "
                   f"Global memory: {mem_mb} MB")
-            n_combos = (len(self.PARAM_GRID['atr_multiplier']) *
-                        len(self.PARAM_GRID['risk_reward_ratio']) *
-                        len(self.PARAM_GRID['consecutive_candles']) *
-                        len(self.PARAM_GRID['opposite_exit_count']))
+            n_combos = 1
+            for v in self.PARAM_GRID.values():
+                n_combos *= len(v)
             print(f"      Grid size: {n_combos:,} combinations per retrain")
 
         except Exception as exc:
             print(f"[GPU] Initialization failed: {exc}")
             print("      Falling back to CPU grid search.")
             self._gpu_ready = False
+
+    # ------------------------------------------------------------------
+    # Tod-minutes helper (used by both CPU and GPU paths)
+    # ------------------------------------------------------------------
+
+    def _compute_tod_minutes(self, window: pd.DataFrame) -> np.ndarray:
+        """
+        Return an int32 array of ET time-of-day (minutes from midnight, 0-1439)
+        for every row in `window`.  Used to evaluate flip_timeframe ranges.
+        """
+        result = []
+        for ts in window['timestamp']:
+            et = self._to_et(ts)
+            result.append(et.hour * 60 + et.minute)
+        return np.array(result, dtype=np.int32)
 
     # ------------------------------------------------------------------
     # Core simulation used by the CPU grid search
@@ -577,16 +711,24 @@ class CVDDivergenceStrategyML(CVDDivergenceStrategy):
                          atr_multiplier: float,
                          risk_reward_ratio: float,
                          consecutive_candles: int,
-                         opposite_exit_count: int) -> float:
+                         opposite_exit_count: int,
+                         flip_mask: Optional[List[bool]] = None) -> float:
         """
         Replay the CVD divergence logic on `window` using the given params.
+
+        flip_mask : pre-computed boolean list (one entry per row in window)
+                    indicating whether that candle is inside the flip window.
+                    Pass None (or omit) for no flip.
 
         Returns average score per trade:
             +risk_reward_ratio  if take-profit hit
             -1.0                if stop-loss hit
-             0.0                if opposite-divergence exit (break-even approx)
+             0.0                if opposite-divergence exit
         Returns -inf if no trades were generated.
         """
+        if flip_mask is None:
+            flip_mask = [False] * len(window)
+
         score = 0.0
         trades = 0
         bullish_count = 0
@@ -630,7 +772,7 @@ class CVDDivergenceStrategyML(CVDDivergenceStrategy):
             sl_dist = atr * atr_multiplier
             tp_dist = sl_dist * risk_reward_ratio
 
-            # Manage open trade
+            # Manage open trade (SL/TP already reflect any flip applied at entry)
             if in_trade:
                 if trade_direction == 'long':
                     if row['low'] <= trade_sl:
@@ -651,15 +793,34 @@ class CVDDivergenceStrategyML(CVDDivergenceStrategy):
 
             # New entry (flat only)
             if not in_trade:
+                in_flip = flip_mask[pos]
+
                 if bullish_count >= consecutive_candles:
-                    trade_sl = row['close'] - sl_dist
-                    trade_tp = row['close'] + tp_dist
-                    trade_direction = 'long'
+                    if in_flip:
+                        # Bullish in flip window → SHORT with SL/TP swapped
+                        # Original LONG: SL=close-sl_dist, TP=close+tp_dist
+                        # Flipped SHORT: SL=close+tp_dist, TP=close-sl_dist
+                        trade_sl = row['close'] + tp_dist
+                        trade_tp = row['close'] - sl_dist
+                        trade_direction = 'short'
+                    else:
+                        trade_sl = row['close'] - sl_dist
+                        trade_tp = row['close'] + tp_dist
+                        trade_direction = 'long'
                     in_trade = True; bullish_count = 0; opp_count = 0
+
                 elif bearish_count >= consecutive_candles:
-                    trade_sl = row['close'] + sl_dist
-                    trade_tp = row['close'] - tp_dist
-                    trade_direction = 'short'
+                    if in_flip:
+                        # Bearish in flip window → LONG with SL/TP swapped
+                        # Original SHORT: SL=close+sl_dist, TP=close-tp_dist
+                        # Flipped LONG:  SL=close-tp_dist, TP=close+sl_dist
+                        trade_sl = row['close'] - tp_dist
+                        trade_tp = row['close'] + sl_dist
+                        trade_direction = 'long'
+                    else:
+                        trade_sl = row['close'] + sl_dist
+                        trade_tp = row['close'] - tp_dist
+                        trade_direction = 'short'
                     in_trade = True; bearish_count = 0; opp_count = 0
 
         return -np.inf if trades == 0 else score / trades
@@ -669,7 +830,26 @@ class CVDDivergenceStrategyML(CVDDivergenceStrategy):
     # ------------------------------------------------------------------
 
     def _retrain_cpu(self, window: pd.DataFrame) -> Tuple[Optional[tuple], float]:
-        """Sequential CPU grid search. Returns (best_params, best_score)."""
+        """
+        Sequential CPU grid search over all parameter combinations including
+        flip_timeframe.  Flip masks are pre-computed once per timeframe option
+        to avoid redundant timestamp conversions in the inner loop.
+
+        Returns (best_params_tuple, best_score).
+        best_params_tuple = (atr_mult, risk_reward, consec, opp_exit, flip_tf_str)
+        """
+        # Pre-compute ET time-of-day once for the whole window
+        tod_list = self._compute_tod_minutes(window).tolist()
+
+        # Build a flip mask for every flip_timeframe candidate up-front
+        flip_mask_cache: Dict[object, List[bool]] = {}
+        for ft in self.PARAM_GRID['flip_timeframe']:
+            start_min, end_min = CVDDivergenceStrategy._parse_flip_timeframe_str(ft)
+            if start_min < 0:
+                flip_mask_cache[ft] = [False] * len(window)
+            else:
+                flip_mask_cache[ft] = [start_min <= tod < end_min for tod in tod_list]
+
         best_score  = -np.inf
         best_params = None
 
@@ -677,10 +857,13 @@ class CVDDivergenceStrategyML(CVDDivergenceStrategy):
             for rrr in self.PARAM_GRID['risk_reward_ratio']:
                 for cc in self.PARAM_GRID['consecutive_candles']:
                     for oec in self.PARAM_GRID['opposite_exit_count']:
-                        s = self._simulate_params(window, atr_mult, rrr, cc, oec)
-                        if s > best_score:
-                            best_score  = s
-                            best_params = (atr_mult, rrr, cc, oec)
+                        for ft in self.PARAM_GRID['flip_timeframe']:
+                            s = self._simulate_params(
+                                window, atr_mult, rrr, cc, oec,
+                                flip_mask=flip_mask_cache[ft])
+                            if s > best_score:
+                                best_score  = s
+                                best_params = (atr_mult, rrr, cc, oec, ft)
 
         return best_params, best_score
 
@@ -692,10 +875,12 @@ class CVDDivergenceStrategyML(CVDDivergenceStrategy):
         """
         Parallel GPU grid search via PyOpenCL.
 
-        Each GPU work-item processes one parameter combination independently.
-        All window data is uploaded once; scores are read back after kernel finish.
+        Each GPU work-item processes one (atr_mult, rr, cc, oe, flip_tf)
+        combination independently.  Window data and tod_minutes are uploaded
+        once; parameter arrays and score buffer are re-created each retrain.
 
-        Returns (best_params, best_score).
+        Returns (best_params_tuple, best_score).
+        best_params_tuple = (atr_mult, risk_reward, consec, opp_exit, flip_tf_str)
         """
         mf = cl.mem_flags
 
@@ -703,8 +888,12 @@ class CVDDivergenceStrategyML(CVDDivergenceStrategy):
             arr = np.ascontiguousarray(window[col].values.astype(np.float32))
             return cl.Buffer(self._cl_ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=arr)
 
-        n          = np.int32(len(window))
-        min_idx    = np.int32(self.lookback * 2)
+        def _i32_buf(arr: np.ndarray) -> 'cl.Buffer':
+            arr = np.ascontiguousarray(arr.astype(np.int32))
+            return cl.Buffer(self._cl_ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=arr)
+
+        n       = np.int32(len(window))
+        min_idx = np.int32(self.lookback * 2)
 
         # Upload window columns
         ph_buf  = _f32_buf('price_high');     php_buf = _f32_buf('price_high_prev')
@@ -716,31 +905,53 @@ class CVDDivergenceStrategyML(CVDDivergenceStrategy):
         lo_buf  = _f32_buf('low')
         cp_buf  = _f32_buf('close')
 
+        # Upload time-of-day array (ET minutes from midnight per candle)
+        tod_buf = _i32_buf(self._compute_tod_minutes(window))
+
         # Upload parameter arrays
         am_arr = np.array(self.PARAM_GRID['atr_multiplier'],      dtype=np.float32)
         rr_arr = np.array(self.PARAM_GRID['risk_reward_ratio'],   dtype=np.float32)
         cc_arr = np.array(self.PARAM_GRID['consecutive_candles'], dtype=np.int32)
         oe_arr = np.array(self.PARAM_GRID['opposite_exit_count'], dtype=np.int32)
 
-        am_buf = cl.Buffer(self._cl_ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=am_arr)
-        rr_buf = cl.Buffer(self._cl_ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=rr_arr)
-        cc_buf = cl.Buffer(self._cl_ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=cc_arr)
-        oe_buf = cl.Buffer(self._cl_ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=oe_arr)
+        # Build flip_timeframe start/end arrays (-1 = no flip)
+        ft_starts_list, ft_ends_list = [], []
+        for ft in self.PARAM_GRID['flip_timeframe']:
+            s, e = CVDDivergenceStrategy._parse_flip_timeframe_str(ft)
+            ft_starts_list.append(s)
+            ft_ends_list.append(e)
+        ft_starts_arr = np.array(ft_starts_list, dtype=np.int32)
+        ft_ends_arr   = np.array(ft_ends_list,   dtype=np.int32)
+        n_ft = len(ft_starts_arr)
 
-        n_total   = len(am_arr) * len(rr_arr) * len(cc_arr) * len(oe_arr)
+        am_buf  = cl.Buffer(self._cl_ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=am_arr)
+        rr_buf  = cl.Buffer(self._cl_ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=rr_arr)
+        cc_buf  = cl.Buffer(self._cl_ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=cc_arr)
+        oe_buf  = cl.Buffer(self._cl_ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=oe_arr)
+        fts_buf = _i32_buf(ft_starts_arr)
+        fte_buf = _i32_buf(ft_ends_arr)
+
+        n_total   = len(am_arr) * len(rr_arr) * len(cc_arr) * len(oe_arr) * n_ft
         scores_np = np.empty(n_total, dtype=np.float32)
         sc_buf    = cl.Buffer(self._cl_ctx, mf.WRITE_ONLY, scores_np.nbytes)
 
-        # Launch kernel
+        # Launch kernel — one work-item per combination
         self._cl_prog.grid_search(
             self._cl_queue, (n_total,), None,
+            # window data
             ph_buf, php_buf, cl_buf, clp_buf,
             pl_buf, plp_buf, ch_buf, chp_buf,
             atr_buf, hi_buf, lo_buf, cp_buf,
+            tod_buf,
+            # scalars
             n, min_idx,
-            am_buf, rr_buf, cc_buf, oe_buf,
+            # parameter arrays
+            am_buf, rr_buf, cc_buf, oe_buf, fts_buf, fte_buf,
+            # dimension sizes
             np.int32(len(am_arr)), np.int32(len(rr_arr)),
             np.int32(len(cc_arr)), np.int32(len(oe_arr)),
+            np.int32(n_ft),
+            # output
             sc_buf,
         )
         self._cl_queue.finish()
@@ -748,17 +959,18 @@ class CVDDivergenceStrategyML(CVDDivergenceStrategy):
         self._cl_queue.finish()
 
         # Find best
-        best_flat = int(np.argmax(scores_np))
+        best_flat  = int(np.argmax(scores_np))
         best_score = float(scores_np[best_flat])
 
         if best_score <= -1e29:
             return None, -np.inf
 
-        # Decode flat index (same encoding as kernel)
+        # Decode flat index (same row-major order as kernel: ft innermost)
         tmp  = best_flat
-        oe_i = tmp % len(oe_arr); tmp //= len(oe_arr)
-        cc_i = tmp % len(cc_arr); tmp //= len(cc_arr)
-        rr_i = tmp % len(rr_arr); tmp //= len(rr_arr)
+        ft_i = tmp % n_ft;         tmp //= n_ft
+        oe_i = tmp % len(oe_arr);  tmp //= len(oe_arr)
+        cc_i = tmp % len(cc_arr);  tmp //= len(cc_arr)
+        rr_i = tmp % len(rr_arr);  tmp //= len(rr_arr)
         am_i = tmp
 
         best_params = (
@@ -766,6 +978,7 @@ class CVDDivergenceStrategyML(CVDDivergenceStrategy):
             float(rr_arr[rr_i]),
             int(cc_arr[cc_i]),
             int(oe_arr[oe_i]),
+            self.PARAM_GRID['flip_timeframe'][ft_i],
         )
         return best_params, best_score
 
@@ -800,12 +1013,20 @@ class CVDDivergenceStrategyML(CVDDivergenceStrategy):
             return
 
         old = (self.atr_multiplier, self.risk_reward_ratio,
-               self.consecutive_candles, self.opposite_exit_count)
+               self.consecutive_candles, self.opposite_exit_count,
+               self.flip_timeframe)
 
+        # Apply all optimized parameters
         self.atr_multiplier      = best_params[0]
         self.risk_reward_ratio   = best_params[1]
         self.consecutive_candles = best_params[2]
         self.opposite_exit_count = best_params[3]
+
+        # Apply optimized flip_timeframe (updates string + start/end minutes)
+        new_ft = best_params[4]
+        self.flip_timeframe = new_ft
+        self._flip_start_min, self._flip_end_min = \
+            CVDDivergenceStrategy._parse_flip_timeframe_str(new_ft)
 
         ts = self.data.iloc[current_index]['timestamp']
         self.param_history.append({
@@ -815,15 +1036,17 @@ class CVDDivergenceStrategyML(CVDDivergenceStrategy):
             'risk_reward_ratio':   self.risk_reward_ratio,
             'consecutive_candles': self.consecutive_candles,
             'opposite_exit_count': self.opposite_exit_count,
+            'flip_timeframe':      self.flip_timeframe,
             'score':               round(best_score, 4),
         })
 
-        if old != best_params:
+        if old != tuple(best_params):
             print(f"  [ML retrain @ {ts}]  "
                   f"atr_mult={self.atr_multiplier}  "
                   f"R:R={self.risk_reward_ratio}  "
                   f"consec={self.consecutive_candles}  "
                   f"opp_exit={self.opposite_exit_count}  "
+                  f"flip={self.flip_timeframe!r}  "
                   f"(avg score/trade={best_score:.3f})")
 
     # ------------------------------------------------------------------

@@ -4,10 +4,10 @@ from backtest_engine import BacktestEngine
 engine = BacktestEngine(initial_capital=10000)
 
 # Load data
-engine.load_data('data/avgo_1min.csv')
+engine.load_data('data/full_avgo_1min_sorted.csv')
 
 # Load strategy
-engine.load_strategy('strategies/cvd_strategy.py', 'CVDDivergenceStrategyMLAggressive')
+engine.load_strategy('strategies/cvd_strategy.py', 'CVDDivergenceStrategyMLConservative')
 
 # Run backtest
 results = engine.run_backtest()
