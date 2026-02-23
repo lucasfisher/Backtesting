@@ -180,10 +180,10 @@ class BacktestEngine:
         
         print(f"\nRunning backtest with {self.strategy.__class__.__name__}...")
         print("=" * 60)
-        
+
         # Initialize strategy with data
         self.strategy.init(self.data)
-        
+
         # Iterate through each candle
         for i in range(len(self.data)):
             current_candle = self.data.iloc[i]

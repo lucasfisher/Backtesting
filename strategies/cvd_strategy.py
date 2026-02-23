@@ -35,6 +35,10 @@ except ImportError:
 # Eastern Time zone used for the end-of-day close rule
 _ET = ZoneInfo('America/New_York')
 
+# Oscillating window constants
+_FOUR_YEAR_SECONDS = 4 * 365.25 * 24 * 3600          # ≈ 126,230,400 s
+_EPOCH = pd.Timestamp("2020-01-01", tz="UTC")         # reference for phase (wave = 0 here)
+
 # ── OpenCL kernel ────────────────────────────────────────────────────────────
 # One work-item per (atr_mult, risk_reward, consec, opp_exit, flip_timeframe)
 # combination.  Each item independently replays the full CVD simulation on the
@@ -556,6 +560,13 @@ class CVDDivergenceStrategyML(CVDDivergenceStrategy):
     - window_size         : Candles of history used for each retrain
     - retrain_every       : How often (in candles) to retrain
     - use_gpu             : Whether to attempt GPU acceleration (default True)
+    - oscillating_phase   : Phase offset (radians) for oscillating_window (default 0)
+
+    Live computed attribute (updated every candle):
+    - oscillating_window  : sin wave in [-1, 1] with a 4-year period, driven by
+                            the candle's UTC timestamp relative to the Unix epoch.
+                            Access via self.oscillating_window at any point during
+                            a run.  Value is also logged in param_history.
     """
 
     # Parameter grid searched at each retrain
@@ -593,7 +604,9 @@ class CVDDivergenceStrategyML(CVDDivergenceStrategy):
                  window_size=300,
                  retrain_every=50,
                  # GPU settings
-                 use_gpu=True):
+                 use_gpu=True,
+                 # Oscillating window
+                 oscillating_phase=0.0):
         super().__init__(
             lookback=lookback,
             consecutive_candles=consecutive_candles,
@@ -610,6 +623,14 @@ class CVDDivergenceStrategyML(CVDDivergenceStrategy):
         # Log of every retrain event for post-run inspection
         self.param_history = []
 
+        # Oscillating window: sine wave in [-1, 1] with a 4-year period.
+        # Updated each candle via _compute_oscillating_window(); read-only externally.
+        self.oscillating_phase = oscillating_phase
+        self.oscillating_window: float = 0.0
+        # True in the descending half of the cycle (after the wave peaks at +1)
+        # → all signals are globally inverted while this is active.
+        self.oscillating_flip: bool = False
+
         # GPU state
         self.use_gpu = use_gpu
         self._gpu_ready = False
@@ -619,6 +640,40 @@ class CVDDivergenceStrategyML(CVDDivergenceStrategy):
 
         if use_gpu:
             self._setup_gpu()
+
+    # ------------------------------------------------------------------
+    # Oscillating window
+    # ------------------------------------------------------------------
+
+    def _compute_oscillating_window(self, index: int) -> float:
+        """
+        Return a sine value in [-1, 1] whose period is exactly 4 years and
+        update self.oscillating_flip.
+
+        Phase is anchored to 2020-01-01 UTC, so the wave starts at 0 on that
+        date and is deterministic regardless of dataset start.
+        An optional oscillating_phase (radians) shifts the wave at construction
+        time without changing its period.
+
+        oscillating_flip is True during the descending half of each cycle
+        (from the +1 peak back through 0 and down to the -1 trough, then back
+        to 0). Equivalently: when the cosine of the same angle is negative.
+        While flipped, generate_signals returns the complete opposite trade.
+
+        Timeline (default phase, anchored at 2020-01-01):
+            2020-01-01  →  wave = 0, rising   → NOT flipped
+            2021-01-01  →  wave ≈ +1 (peak)   → flip turns ON
+            2022-01-01  →  wave = 0, falling   → still flipped
+            2023-01-01  →  wave ≈ -1 (trough)  → flip turns OFF
+            2024-01-01  →  wave = 0, rising    → NOT flipped (cycle repeats)
+        """
+        ts = pd.Timestamp(self.data.iloc[index]['timestamp'])
+        if ts.tzinfo is None:
+            ts = ts.tz_localize('UTC')
+        elapsed = (ts - _EPOCH).total_seconds()
+        angle = 2 * np.pi * elapsed / _FOUR_YEAR_SECONDS + self.oscillating_phase
+        self.oscillating_flip = bool(np.cos(angle) < 0)
+        return float(np.sin(angle))
 
     # ------------------------------------------------------------------
     # GPU setup
@@ -1016,11 +1071,13 @@ class CVDDivergenceStrategyML(CVDDivergenceStrategy):
                self.consecutive_candles, self.opposite_exit_count,
                self.flip_timeframe)
 
-        # Apply all optimized parameters
-        self.atr_multiplier      = best_params[0]
-        self.risk_reward_ratio   = best_params[1]
-        self.consecutive_candles = best_params[2]
-        self.opposite_exit_count = best_params[3]
+        # Blend optimized parameters: mean of current value and grid-search winner.
+        # Floats are averaged directly; ints are rounded to the nearest integer.
+        # This softens the transition between retrain cycles.
+        self.atr_multiplier      = (self.atr_multiplier + best_params[0]) / 2
+        self.risk_reward_ratio   = (self.risk_reward_ratio + best_params[1]) / 2
+        self.consecutive_candles = round((self.consecutive_candles + best_params[2]) / 2)
+        self.opposite_exit_count = round((self.opposite_exit_count + best_params[3]) / 2)
 
         # Apply optimized flip_timeframe (updates string + start/end minutes)
         new_ft = best_params[4]
@@ -1037,6 +1094,8 @@ class CVDDivergenceStrategyML(CVDDivergenceStrategy):
             'consecutive_candles': self.consecutive_candles,
             'opposite_exit_count': self.opposite_exit_count,
             'flip_timeframe':      self.flip_timeframe,
+            'oscillating_window':  round(self.oscillating_window, 6),
+            'oscillating_flip':    self.oscillating_flip,
             'score':               round(best_score, 4),
         })
 
@@ -1054,13 +1113,26 @@ class CVDDivergenceStrategyML(CVDDivergenceStrategy):
     # ------------------------------------------------------------------
 
     def generate_signals(self, index: int) -> Optional[Dict]:
+        # Update oscillating_window and oscillating_flip for this candle
+        self.oscillating_window = self._compute_oscillating_window(index)
+
         # Retrain when enough new candles have accumulated
         if (index - self.last_retrain_index) >= self.retrain_every:
             self._retrain(index)
             self.last_retrain_index = index
 
-        # Delegate to parent (includes ATR-based SL/TP + EOD close)
-        return super().generate_signals(index)
+        signal = super().generate_signals(index)
+
+        # Global oscillator flip: invert direction and swap SL/TP for the entire
+        # descending half of the 4-year cycle (after the wave peaks at +1).
+        if signal is not None and self.oscillating_flip:
+            signal = {
+                'direction':   'short' if signal['direction'] == 'long' else 'long',
+                'stop_loss':   signal['take_profit'],
+                'take_profit': signal['stop_loss'],
+            }
+
+        return signal
 
 
 # ──────────────────────────────────────────────────────────────────────
